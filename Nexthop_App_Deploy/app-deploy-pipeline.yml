@@ -1,0 +1,194 @@
+# ==============================================================================
+# NextOps Application CI/CD Pipeline (Docker + DevSecOps + Private VM Deploy)
+# Triggers automatically after Infra Pipeline completes, OR manually per env.
+# ==============================================================================
+
+trigger: none
+
+# Auto-trigger when Infra pipeline succeeds on main/master
+resources:
+  pipelines:
+    - pipeline: infraPipeline
+      source: 'Nexthop_Project'
+      trigger:
+        branches:
+          include:
+            - main
+            - master
+
+parameters:
+  - name: environment
+    displayName: Target Environment
+    type: string
+    default: dev
+    values:
+      - dev
+      - qa
+      - prod
+
+variables:
+  serviceConnection: 'Nexthop'
+  resourceGroup: 'rg-nexthop-${{ parameters.environment }}'
+  backendVmName: 'vm-backend-${{ parameters.environment }}'
+  frontendVmName: 'vm-frontend-${{ parameters.environment }}'
+  backendLbPipName: 'pip-lb-backend-${{ parameters.environment }}'
+  frontendLbPipName: 'pip-lb-${{ parameters.environment }}'
+  pgSecretName: 'pg-admin-password'
+  pgAdminUser: 'pgadmin'
+  pgDatabase: 'appdb'
+  dbRepoUrl: 'https://github.com/devopsinsiders/nextops-database.git'
+  backendRepoUrl: 'https://github.com/devopsinsiders/nextops-query-service.git'
+  frontendRepoUrl: 'https://github.com/devopsinsiders/nextops-dashboard.git'
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+  # ============================================================================
+  # STAGE 1: Clone Apps, Build Docker Images & Security Scans (SAST + Secrets + Trivy)
+  # ============================================================================
+  - stage: BuildAndScan
+    displayName: 'Build Docker & Security Scan'
+    jobs:
+      - job: SecurityAndDockerBuild
+        displayName: 'Gitleaks + Bandit + Docker Build + Trivy'
+        steps:
+          - script: |
+              set -e
+              mkdir -p "$(Build.ArtifactStagingDirectory)/apps"
+              git clone --depth 1 "$(dbRepoUrl)" "$(Build.ArtifactStagingDirectory)/apps/nextops-database"
+              git clone --depth 1 "$(backendRepoUrl)" "$(Build.ArtifactStagingDirectory)/apps/nextops-query-service"
+              git clone --depth 1 "$(frontendRepoUrl)" "$(Build.ArtifactStagingDirectory)/apps/nextops-dashboard"
+            displayName: 'Clone Application Repositories'
+
+          # 1. Secret Scanning (Gitleaks)
+          - script: |
+              curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz -o /tmp/gitleaks.tar.gz
+              tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+              /tmp/gitleaks detect --source "$(Build.ArtifactStagingDirectory)/apps" --no-git --exit-code 0 --report-path "$(Build.ArtifactStagingDirectory)/gitleaks-report.json"
+            displayName: 'Secret Scan (Gitleaks)'
+
+          # 2. Python SAST Security Scan (Bandit)
+          - script: |
+              pip install --quiet bandit
+              bandit -r "$(Build.ArtifactStagingDirectory)/apps/nextops-query-service" -f txt || true
+            displayName: 'Python SAST Scan (Bandit)'
+
+          # 3. Build Docker Images (verify Dockerfiles build cleanly)
+          - script: |
+              set -e
+              docker build -t nextops-query-service:scan "$(Build.ArtifactStagingDirectory)/apps/nextops-query-service"
+              docker build -t nextops-dashboard:scan "$(Build.ArtifactStagingDirectory)/apps/nextops-dashboard"
+            displayName: 'Build Backend & Frontend Docker Images'
+
+          # 4. Container & Filesystem Vulnerability Scan (Trivy)
+          - script: |
+              curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+              echo "=== Trivy Scan: Backend Image ==="
+              trivy image --severity HIGH,CRITICAL --exit-code 0 nextops-query-service:scan
+              echo "=== Trivy Scan: Frontend Image ==="
+              trivy image --severity HIGH,CRITICAL --exit-code 0 nextops-dashboard:scan
+            displayName: 'Container Vulnerability Scan (Trivy)'
+
+  # ============================================================================
+  # STAGE 2: Manual Approval before Deploying to Environment
+  # ============================================================================
+  - stage: Approval
+    displayName: 'Manual Approval (${{ parameters.environment }})'
+    dependsOn: BuildAndScan
+    condition: succeeded()
+    jobs:
+      - job: WaitForApproval
+        pool: server
+        timeoutInMinutes: 1440
+        steps:
+          - task: ManualValidation@0
+            timeoutInMinutes: 1440
+            inputs:
+              notifyUsers: ''
+              instructions: 'Review Gitleaks, Bandit, and Trivy scan reports, then approve to deploy NextOps apps (DB + Backend + Frontend) to ${{ parameters.environment }}.'
+              onTimeout: 'reject'
+
+  # ============================================================================
+  # STAGE 3: Apply DB Schema + Deploy Backend Docker Container on vm-backend
+  # ============================================================================
+  - stage: DeployBackend
+    displayName: 'Deploy DB Schema & Backend (${{ parameters.environment }})'
+    dependsOn: Approval
+    condition: succeeded()
+    jobs:
+      - job: BackendDeploy
+        displayName: 'DB Schema + Query Service (Docker)'
+        steps:
+          - task: AzureCLI@2
+            displayName: 'Deploy DB Schema & Backend via az vm run-command'
+            inputs:
+              azureSubscription: '$(serviceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                set -euo pipefail
+
+                # Dynamically discover Key Vault, PostgreSQL FQDN & Backend LB IP in this RG
+                KV_NAME=$(az keyvault list -g "$(resourceGroup)" --query "[0].name" -o tsv)
+                PG_HOST=$(az postgres flexible-server list -g "$(resourceGroup)" --query "[0].fullyQualifiedDomainName" -o tsv)
+                PG_PASS=$(az keyvault secret show --vault-name "$KV_NAME" --name "$(pgSecretName)" --query "value" -o tsv)
+                BACKEND_LB_IP=$(az network public-ip show -g "$(resourceGroup)" -n "$(backendLbPipName)" --query "ipAddress" -o tsv)
+
+                echo "##vso[task.setsecret]$PG_PASS"
+                PG_PASS_HEX=$(python3 -c 'import sys; print(sys.argv[1].encode().hex())' "$PG_PASS")
+                echo "##vso[task.setsecret]$PG_PASS_HEX"
+                echo "Key Vault: $KV_NAME | PostgreSQL: $PG_HOST | Backend LB IP: $BACKEND_LB_IP"
+
+                # Run deploy-backend.sh inside private vm-backend (no Public IP / SSH needed)
+                az vm run-command invoke \
+                  --resource-group "$(resourceGroup)" \
+                  --name "$(backendVmName)" \
+                  --command-id RunShellScript \
+                  --scripts @scripts/deploy-backend.sh \
+                  --parameters "$PG_HOST" "$(pgAdminUser)" "$PG_PASS_HEX" "$(pgDatabase)" "$(dbRepoUrl)" "$(backendRepoUrl)"
+
+                # Verify Backend API is reachable through Backend Load Balancer
+                echo "Verifying http://${BACKEND_LB_IP}:8000/ ..."
+                sleep 5
+                curl -fsS --retry 5 --retry-delay 5 "http://${BACKEND_LB_IP}:8000/"
+                echo ""
+
+  # ============================================================================
+  # STAGE 4: Deploy Frontend Dashboard Docker Container on vm-frontend
+  # ============================================================================
+  - stage: DeployFrontend
+    displayName: 'Deploy Frontend Dashboard (${{ parameters.environment }})'
+    dependsOn: DeployBackend
+    condition: succeeded()
+    jobs:
+      - job: FrontendDeploy
+        displayName: 'NextOps Dashboard (Docker + Nginx)'
+        steps:
+          - task: AzureCLI@2
+            displayName: 'Deploy Frontend via az vm run-command'
+            inputs:
+              azureSubscription: '$(serviceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                set -euo pipefail
+
+                BACKEND_LB_IP=$(az network public-ip show -g "$(resourceGroup)" -n "$(backendLbPipName)" --query "ipAddress" -o tsv)
+                FRONTEND_LB_IP=$(az network public-ip show -g "$(resourceGroup)" -n "$(frontendLbPipName)" --query "ipAddress" -o tsv)
+
+                echo "Linking Frontend ($FRONTEND_LB_IP) -> Backend API ($BACKEND_LB_IP:8000)"
+
+                # Run deploy-frontend.sh inside private vm-frontend (no Public IP / SSH needed)
+                az vm run-command invoke \
+                  --resource-group "$(resourceGroup)" \
+                  --name "$(frontendVmName)" \
+                  --command-id RunShellScript \
+                  --scripts @scripts/deploy-frontend.sh \
+                  --parameters "$BACKEND_LB_IP" "$(frontendRepoUrl)"
+
+                # Verify Frontend Dashboard is reachable through Frontend Load Balancer
+                echo "Verifying http://${FRONTEND_LB_IP}/ ..."
+                sleep 5
+                curl -fsS -I --retry 5 --retry-delay 5 "http://${FRONTEND_LB_IP}/" | head -5
+                echo "Frontend Live URL: http://${FRONTEND_LB_IP}/"
