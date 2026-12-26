@@ -132,7 +132,7 @@ vms = {
     tags = { env = "qa", project = "nexthop" }
   }
   database = {
-    enabled             = true
+    enabled             = false
     name                = "vm-database-qa"
     nic_name            = "nic-vm-database-qa"
     location            = "canadacentral"

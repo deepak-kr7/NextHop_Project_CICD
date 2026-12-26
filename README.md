@@ -130,7 +130,7 @@ NextHop_Project_CICD/
 | **State File Key** | `dev.terraform.tfstate` | `qa.terraform.tfstate` | `prod.terraform.tfstate` |
 | **Frontend VM** | `vm-frontend-dev` (`Standard_F1ams_v7`) | `vm-frontend-qa` (`Standard_F1ams_v7`) | `vm-frontend-prod` (`Standard_F1ams_v7`) |
 | **Backend VM** | `vm-backend-dev` (`Standard_D2s_v7`) | `vm-backend-qa` (`Standard_D2s_v7`) | `vm-backend-prod` (`Standard_D2s_v7`) |
-| **Database VM** | Disabled (`enabled = false`) | Enabled (`vm-database-qa`) | Enabled (`vm-database-prod`) |
+| **Database VM** | Disabled (`enabled = false`) | Disabled (`enabled = false`) | Disabled (`enabled = false`) |
 | **PostgreSQL Server** | `pg-nexthop-dev-new` (`B_Standard_B1ms`) | `pg-nexthop-qa-b18g2` (`B_Standard_B1ms`) | `pg-nexthop-prod-b18g2` (`B_Standard_B1ms`) |
 | **Key Vault** | `kv-nexthop-dev-Test` | `kv-nexthop-qa-b18g2` | `kv-nexthop-prod-b18g2` |
 

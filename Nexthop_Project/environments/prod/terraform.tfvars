@@ -132,7 +132,7 @@ vms = {
     tags = { env = "prod", project = "nexthop" }
   }
   database = {
-    enabled             = true
+    enabled             = false
     name                = "vm-database-prod"
     nic_name            = "nic-vm-database-prod"
     location            = "canadacentral"
